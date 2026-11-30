@@ -56,7 +56,11 @@ export async function proxyRequest(
         delete parsed.spendlight_project;
       }
       if (stream && isChat) {
-        const so = (parsed.stream_options as Record<string, unknown> | undefined) ?? {};
+        // Non-objects throw on assignment (or drop the flag, for arrays) and the
+        // catch then forwards the raw body: the local tag leaks and max_tokens
+        // never reaches preflight, so the call holds the entire hard cap.
+        const current = parsed.stream_options;
+        const so = isPlainObject(current) ? current : {};
         so.include_usage = true;
         parsed.stream_options = so;
       }
@@ -470,6 +474,12 @@ function filterResponseHeaders(headers: Headers, req: IncomingMessage): Record<s
   });
   Object.assign(out, corsHeaders(req));
   return out;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isJsonReq(req: IncomingMessage): boolean {
