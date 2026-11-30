@@ -25,6 +25,7 @@ const SMALL_USAGE = {
 };
 
 const hits = { bounded: 0, unbounded: 0 };
+const capturedStreams: Record<string, unknown>[] = [];
 
 function fail(message: string): never {
   console.error(`SMOKE FAIL: ${message}`);
@@ -95,7 +96,9 @@ async function main(): Promise<void> {
       payload = {};
     }
     if (url.pathname === "/chat/completions" || url.pathname === "/v1/chat/completions") {
+      if (payload.capture_stream === true) capturedStreams.push(payload);
       if (payload.stream === true) {
+        if (payload.delay === true) await new Promise((resolve) => setTimeout(resolve, 200));
         writeStream(res);
         return;
       }
@@ -339,6 +342,7 @@ async function main(): Promise<void> {
     await testUnboundedRace(dir, mockUrl);
     await testBoundedRace(dir, mockUrl);
     await testStreamCutoff(dir, mockUrl);
+    await testStreamOptionsShape(dir, mockUrl);
     testCalendarDayBounds();
     testCalendarWeekBounds();
     testCalendarMonthBounds();
@@ -365,7 +369,7 @@ async function main(): Promise<void> {
     await testProjectModelPairs(dir, mockUrl);
     await testTopRequests(dir, mockUrl);
 
-    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, stream cutoff, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests");
+    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, stream cutoff, stream options, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests");
   } finally {
     await app.close();
     await new Promise<void>((resolve) => mock.close(() => resolve()));
@@ -438,6 +442,78 @@ async function testBoundedRace(dir: string, mockUrl: string): Promise<void> {
     );
     assert(again.status === 200, `hold should release after settle, got ${again.status}`);
     await again.text();
+  });
+}
+
+async function testStreamOptionsShape(dir: string, mockUrl: string): Promise<void> {
+  capturedStreams.length = 0;
+  await withApp(dir, "stream-options", mockUrl, { softUsd: null, hardUsd: 0.01 }, async (base) => {
+    const badValues: unknown[] = ["include", 1, true, false, null, []];
+    for (const streamOptions of badValues) {
+      const res = await postChat(
+        base,
+        "opts",
+        JSON.stringify({
+          model: "gpt-4o-mini",
+          stream: true,
+          stream_options: streamOptions,
+          max_tokens: 1000,
+          capture_stream: true,
+          spendlight_project: "from-body",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      const text = await res.text();
+      assert(res.status === 200, `bad stream_options ${JSON.stringify(streamOptions)} status ${res.status}: ${text.slice(0, 160)}`);
+    }
+    const kept = await postChat(
+      base,
+      "opts",
+      JSON.stringify({
+        model: "gpt-4o-mini",
+        stream: true,
+        stream_options: { include_usage: false, custom: "keep" },
+        max_tokens: 1000,
+        capture_stream: true,
+        spendlight_project: "from-body",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    assert(kept.status === 200, `object stream_options status ${kept.status}`);
+    await kept.text();
+
+    assert(capturedStreams.length === badValues.length + 1, `captured ${capturedStreams.length} stream bodies`);
+    for (const body of capturedStreams) {
+      assert(!("spendlight_project" in body), `spendlight_project forwarded: ${JSON.stringify(body.spendlight_project)}`);
+      const options = body.stream_options as { include_usage?: unknown; custom?: unknown } | undefined;
+      assert(options?.include_usage === true, `include_usage missing on ${JSON.stringify(body.stream_options)}`);
+      assert(body.max_tokens === 1000, `max_tokens dropped: ${JSON.stringify(body.max_tokens)}`);
+    }
+    const last = capturedStreams[capturedStreams.length - 1];
+    assert(
+      (last?.stream_options as { custom?: unknown } | undefined)?.custom === "keep",
+      "plain stream_options object should keep its other fields",
+    );
+
+    capturedStreams.length = 0;
+    const body = JSON.stringify({
+      model: "gpt-4o-mini",
+      stream: true,
+      stream_options: false,
+      max_tokens: 1000,
+      delay: true,
+      capture_stream: true,
+      small: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const [a, b] = await Promise.all([postChat(base, "opts", body), postChat(base, "opts", body)]);
+    const statuses = [a.status, b.status].sort((x, y) => x - y);
+    assert(
+      statuses[0] === 200 && statuses[1] === 200,
+      `malformed stream_options must not hold the whole hard cap, statuses ${statuses.join(",")}`,
+    );
+    await Promise.all([a.text(), b.text()]);
+    assert(capturedStreams.length === 2, `both malformed streams should reach upstream, got ${capturedStreams.length}`);
   });
 }
 
