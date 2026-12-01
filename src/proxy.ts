@@ -160,7 +160,7 @@ export async function proxyRequest(
           db,
           config,
           project,
-          model,
+          model: piped.model,
           usage: piped.usage,
           status: upstream.status,
           path: url.pathname,
@@ -228,17 +228,18 @@ async function pipeSse(
   body: ReadableStream<Uint8Array>,
   res: ServerResponse,
   args: PipeArgs,
-): Promise<{ usage: Usage; upstreamId: string | null; stopped: boolean }> {
+): Promise<{ usage: Usage; upstreamId: string | null; stopped: boolean; model: string }> {
   const reader = body.getReader();
   let pending = Buffer.alloc(0);
   let completionChars = 0;
   let forwarded = "";
   let stopped = false;
+  let pricedModel = args.model;
   const promptTokens = args.preflight?.usage.promptTokens ?? 0;
 
   const runningCost = (chars: number) =>
     estimateCostUsd(
-      args.model,
+      pricedModel,
       {
         promptTokens,
         completionTokens: roughTokens(chars),
@@ -259,6 +260,8 @@ async function pipeSse(
         if (!sep) break;
         const eventBuf = pending.subarray(0, sep.index + sep.len);
         const eventText = eventBuf.toString("utf8");
+        const seen = modelFromSseEvent(eventText);
+        if (seen) pricedModel = seen;
         const added = completionCharsFromEvent(eventText);
         const nextChars = completionChars + added;
         if (args.capUsd != null && added > 0 && runningCost(nextChars) >= args.capUsd) {
@@ -282,7 +285,10 @@ async function pipeSse(
       const frame = `data: ${JSON.stringify(budgetErrorBody("Spendlight hard budget reached while streaming; forwarding stopped."))}\n\n`;
       if (!res.writableEnded) res.write(frame);
     } else if (pending.length && !res.writableEnded) {
-      forwarded += pending.toString("utf8");
+      const tail = pending.toString("utf8");
+      const seen = modelFromSseEvent(tail);
+      if (seen) pricedModel = seen;
+      forwarded += tail;
       res.write(pending);
     }
     if (!res.writableEnded) res.end();
@@ -299,7 +305,26 @@ async function pipeSse(
     usage: official ?? counted,
     upstreamId: extractSseId(forwarded),
     stopped,
+    model: pricedModel,
   };
+}
+
+/** Last non-empty `model` on an SSE event, or null when the provider did not name one. */
+function modelFromSseEvent(event: string): string | null {
+  let found: string | null = null;
+  for (const line of event.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      const parsed = JSON.parse(data) as { model?: unknown };
+      if (typeof parsed.model === "string" && parsed.model) found = parsed.model;
+    } catch {
+      // ignore partial JSON
+    }
+  }
+  return found;
 }
 
 function findBlankLine(buf: Buffer): { index: number; len: number } | null {

@@ -95,8 +95,10 @@ async function main(): Promise<void> {
       payload = {};
     }
     if (url.pathname === "/chat/completions" || url.pathname === "/v1/chat/completions") {
+      const billed =
+        typeof payload.billModel === "string" && payload.billModel ? payload.billModel : "gpt-4o-mini";
       if (payload.stream === true) {
-        writeStream(res);
+        writeStream(res, payload.omitStreamModel === true ? "" : billed);
         return;
       }
       if (payload.delay === true) {
@@ -108,7 +110,7 @@ async function main(): Promise<void> {
         id: "chatcmpl-smoke",
         object: "chat.completion",
         created: 1_700_000_000,
-        model: "gpt-4o-mini",
+        model: billed,
         choices: [
           {
             index: 0,
@@ -364,8 +366,9 @@ async function main(): Promise<void> {
     await testDailyDst(dir, mockUrl);
     await testProjectModelPairs(dir, mockUrl);
     await testTopRequests(dir, mockUrl);
+    await testUpstreamModel(dir, mockUrl);
 
-    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, stream cutoff, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests");
+    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, stream cutoff, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests, upstream model");
   } finally {
     await app.close();
     await new Promise<void>((resolve) => mock.close(() => resolve()));
@@ -529,7 +532,7 @@ async function summaryOf(base: string): Promise<{
     windowStart: string | null;
   };
   events: { type: string; project: string; message: string; createdAt: string }[];
-  recent: { streamed?: number; error?: string | null; totalTokens?: number; costUsd?: number }[];
+  recent: { streamed?: number; error?: string | null; totalTokens?: number; costUsd?: number; model?: string }[];
 }> {
   return (await fetch(`${base}/api/summary`).then((r) => r.json())) as {
     spendUsd: number;
@@ -542,7 +545,7 @@ async function summaryOf(base: string): Promise<{
       windowStart: string | null;
     };
     events: { type: string; project: string; message: string; createdAt: string }[];
-    recent: { streamed?: number; error?: string | null; totalTokens?: number; costUsd?: number }[];
+    recent: { streamed?: number; error?: string | null; totalTokens?: number; costUsd?: number; model?: string }[];
   };
 }
 
@@ -2774,6 +2777,88 @@ function civilYmd(timeZone: string, date: Date): string {
   return `${map.year}-${map.month}-${map.day}`;
 }
 
+async function testUpstreamModel(dir: string, mockUrl: string): Promise<void> {
+  const gpt4o = 0.75;
+  await withApp(dir, "upstream-model", mockUrl, { softUsd: null, hardUsd: 5 }, async (base) => {
+    const stream = await postChat(
+      base,
+      "alias",
+      JSON.stringify({
+        model: "gpt-4o-mini",
+        billModel: "gpt-4o",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    const streamBody = await stream.text();
+    assert(stream.status === 200, `upstream-model stream status ${stream.status}: ${streamBody.slice(0, 180)}`);
+    assert(streamBody.includes("END_OF_STREAM_MARKER"), "upstream-model stream did not finish");
+    const json = await postChat(
+      base,
+      "alias",
+      JSON.stringify({
+        model: "gpt-4o-mini",
+        billModel: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    assert(json.status === 200, `upstream-model json status ${json.status}`);
+    const costHeader = Number(json.headers.get("x-spendlight-cost-usd"));
+    assert(Math.abs(costHeader - gpt4o) < 1e-9, `json cost header ${costHeader}`);
+    const summary = await summaryOf(base);
+    assert(summary.requests === 2, `upstream-model rows ${summary.requests}`);
+    assert(Math.abs(summary.spendUsd - gpt4o * 2) < 1e-9, `upstream-model spend ${summary.spendUsd}`);
+    const streamed = summary.recent.find((row) => row.streamed === 1);
+    const buffered = summary.recent.find((row) => row.streamed === 0);
+    assert(streamed?.model === "gpt-4o", `stream logged ${streamed?.model} at ${streamed?.costUsd}`);
+    assert(buffered?.model === "gpt-4o", `json logged ${buffered?.model} at ${buffered?.costUsd}`);
+    assert(Math.abs((streamed?.costUsd ?? 0) - gpt4o) < 1e-9, `stream cost ${streamed?.costUsd}`);
+    assert(Math.abs((buffered?.costUsd ?? 0) - gpt4o) < 1e-9, `json cost ${buffered?.costUsd}`);
+  });
+
+  await withApp(dir, "upstream-model-omit", mockUrl, { softUsd: null, hardUsd: 1 }, async (base) => {
+    const stream = await postChat(
+      base,
+      "alias",
+      JSON.stringify({
+        model: "gpt-4o-mini",
+        stream: true,
+        omitStreamModel: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    const body = await stream.text();
+    assert(stream.status === 200, `omit-model stream status ${stream.status}: ${body.slice(0, 180)}`);
+    assert(body.includes("END_OF_STREAM_MARKER"), "omit-model stream did not finish");
+    const summary = await summaryOf(base);
+    const row = summary.recent[0];
+    assert(row?.model === "gpt-4o-mini", `model-less stream logged ${row?.model}`);
+    assert(Math.abs(summary.spendUsd - 0.045) < 1e-6, `model-less stream spend ${summary.spendUsd}`);
+  });
+
+  await withApp(dir, "upstream-model-cap", mockUrl, { softUsd: null, hardUsd: 0.002 }, async (base) => {
+    const stream = await postChat(
+      base,
+      "alias",
+      JSON.stringify({
+        model: "gpt-4o-mini",
+        billModel: "gpt-4o",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    const body = await stream.text();
+    assert(stream.status === 200, `capped stream status ${stream.status}: ${body.slice(0, 180)}`);
+    assert(!body.includes("AAAAAAAA"), "cheap request model let an expensive stream past the cap");
+    assert(body.includes("budget_hard_limit"), "capped stream missing budget error frame");
+    const summary = await summaryOf(base);
+    const row = summary.recent[0];
+    assert(row?.model === "gpt-4o", `capped stream logged ${row?.model}`);
+    assert(row?.error?.includes("hard budget") === true, `capped stream error ${row?.error}`);
+    assert(summary.spendUsd < 0.002, `capped stream spend ${summary.spendUsd} should stay under the hold`);
+  });
+}
+
 async function testSoftWarnLifetimeDedupe(dir: string, mockUrl: string): Promise<void> {
   await withApp(dir, "soft-life", mockUrl, { softUsd: 0.00001, hardUsd: 100 }, async (base, app) => {
     const yesterday = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
@@ -2802,14 +2887,16 @@ function readReq(req: IncomingMessage): Promise<string> {
   });
 }
 
-function writeStream(res: ServerResponse): void {
+function writeStream(res: ServerResponse, model = ""): void {
   const piece = "A".repeat(800);
   const events = [];
+  const frame = (data: Record<string, unknown>) =>
+    `data: ${JSON.stringify(model ? { model, ...data } : data)}\n\n`;
   for (let i = 0; i < 30; i++) {
-    events.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece } }] })}\n\n`);
+    events.push(frame({ choices: [{ index: 0, delta: { content: piece } }] }));
   }
-  events.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "END_OF_STREAM_MARKER" } }] })}\n\n`);
-  events.push(`data: ${JSON.stringify({ id: "chatcmpl-stream", usage: MOCK_USAGE })}\n\n`);
+  events.push(frame({ choices: [{ index: 0, delta: { content: "END_OF_STREAM_MARKER" } }] }));
+  events.push(frame({ id: "chatcmpl-stream", usage: MOCK_USAGE }));
   events.push("data: [DONE]\n\n");
   try {
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
