@@ -307,7 +307,7 @@ Local README badge (only useful on a machine that can reach the proxy):
 ![spend](http://127.0.0.1:8787/badge.svg)
 ```
 
-Streaming chat completions: Spendlight sets `stream_options.include_usage` so a finished stream can log provider usage. If a running estimate hits the hard cap first, forwarding stops and the ledger records the partial estimate instead of waiting for the final SSE usage chunk.
+Streaming chat completions: Spendlight sets `stream_options.include_usage` so a finished stream can log provider usage. That usage is priced with the model id on the stream when the provider sends one, the same way a JSON completion uses the response model. Until a model id arrives, the request model is used, including for the running estimate that stops forwarding at the hard cap. If that estimate hits the cap first, forwarding stops and the ledger records the partial estimate instead of waiting for the final SSE usage chunk.
 
 ## Security (local proxy)
 
