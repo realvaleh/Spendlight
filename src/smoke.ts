@@ -7,7 +7,7 @@ import { DEFAULT_FALLBACK, DEFAULT_PRICING, loadConfig, normalizeUpstreamUrl } f
 import { calendarDayBounds, calendarDayKey, calendarMonthBounds, calendarWeekBounds, shiftCalendarDay, SkippedLocalTimeError, utcFromCivilTime } from "./day.js";
 import { closeDb, insertRequest, openDb, type Db } from "./db.js";
 import { createApp, listen, type App } from "./server.js";
-import { estimateCostUsd } from "./pricing.js";
+import { estimateCostUsd, preflightFromBody } from "./pricing.js";
 import { joinUpstream, normalizeModelId, normalizeProjectTag, sanitizeProject } from "./proxy.js";
 
 const MOCK_USAGE = {
@@ -43,6 +43,7 @@ async function main(): Promise<void> {
     DEFAULT_FALLBACK,
   ).costUsd;
   assert(Math.abs(cost - 0.045) < 1e-9, `expected $0.045 cost, got ${cost}`);
+  assertStringMaxTokens();
 
   assert(normalizeUpstreamUrl("https://api.openai.com/v1/") === "https://api.openai.com/v1", "strip trailing slash");
   const redacted = normalizeUpstreamUrl("https://user:sk-secret@api.openai.com/v1");
@@ -338,6 +339,7 @@ async function main(): Promise<void> {
 
     await testUnboundedRace(dir, mockUrl);
     await testBoundedRace(dir, mockUrl);
+    await testStringMaxTokensHold(dir, mockUrl);
     await testStreamCutoff(dir, mockUrl);
     testCalendarDayBounds();
     testCalendarWeekBounds();
@@ -365,7 +367,7 @@ async function main(): Promise<void> {
     await testProjectModelPairs(dir, mockUrl);
     await testTopRequests(dir, mockUrl);
 
-    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, stream cutoff, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests");
+    console.log("SMOKE OK: logged completion, csv export, json export, hard kill-switch, receipts, pass-through, cors, budget race, string token cap, stream cutoff, day window, week window, month window, project scope, model scope, time scope, daily breakdown, project-model spend, top requests");
   } finally {
     await app.close();
     await new Promise<void>((resolve) => mock.close(() => resolve()));
@@ -438,6 +440,71 @@ async function testBoundedRace(dir: string, mockUrl: string): Promise<void> {
     );
     assert(again.status === 200, `hold should release after settle, got ${again.status}`);
     await again.text();
+  });
+}
+
+function assertStringMaxTokens(): void {
+  const messages = [{ role: "user", content: "hi" }];
+  const price = (maxTokens: unknown, maxCompletion?: unknown) =>
+    preflightFromBody(
+      "gpt-4o-mini",
+      {
+        model: "gpt-4o-mini",
+        messages,
+        ...(maxCompletion !== undefined ? { max_completion_tokens: maxCompletion } : {}),
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      },
+      "/v1/chat/completions",
+      DEFAULT_PRICING,
+      DEFAULT_FALLBACK,
+    );
+  const numeric = price(128);
+  const text = price("128");
+  assert(text.outputBounded === true, "string max_tokens should bound the hold");
+  assert(text.usage.completionTokens === numeric.usage.completionTokens, "string max_tokens should match the numeric cap");
+  assert(Math.abs(text.costUsd - numeric.costUsd) < 1e-12, `string max_tokens cost ${text.costUsd} != ${numeric.costUsd}`);
+  assert(price(" 128 ").usage.completionTokens === 128, "string max_tokens should ignore surrounding space");
+  assert(price("10.9").usage.completionTokens === 10, "fractional string max_tokens should floor");
+  assert(price("+32").usage.completionTokens === 32, "signed string max_tokens should parse");
+  const zero = price("0");
+  assert(zero.outputBounded === true && zero.usage.completionTokens === 0, "string zero should stay a real cap");
+  const preferred = price(999, "10");
+  assert(preferred.usage.completionTokens === 10, "string max_completion_tokens should win over max_tokens");
+  for (const raw of ["lots", "", "  ", "0x10", "1e3", "-3", true, null]) {
+    const hold = price(raw);
+    assert(hold.outputBounded === false, `${JSON.stringify(raw)} should not bound output`);
+    assert(hold.usage.completionTokens === 0, `${JSON.stringify(raw)} should not invent completion tokens`);
+  }
+  const embed = preflightFromBody(
+    "text-embedding-3-small",
+    { input: "hi", max_tokens: "5000" },
+    "/v1/embeddings",
+    DEFAULT_PRICING,
+    DEFAULT_FALLBACK,
+  );
+  assert(embed.outputBounded === true, "embeddings stay bounded without a completion cap");
+  assert(embed.usage.completionTokens === 0, "embeddings should ignore a string max_tokens");
+}
+
+async function testStringMaxTokensHold(dir: string, mockUrl: string): Promise<void> {
+  await withApp(dir, "string-cap", mockUrl, { softUsd: null, hardUsd: 0.05 }, async (base) => {
+    const body = JSON.stringify({
+      model: "gpt-4o-mini",
+      max_tokens: "1000",
+      delay: true,
+      small: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const [a, b] = await Promise.all([postChat(base, "string-cap", body), postChat(base, "string-cap", body)]);
+    const statuses = [a.status, b.status].sort((x, y) => x - y);
+    assert(
+      statuses[0] === 200 && statuses[1] === 200,
+      `string max_tokens should not reserve the whole hard cap, got ${statuses.join(",")}`,
+    );
+    await Promise.all([a.text(), b.text()]);
+    const summary = await summaryOf(base);
+    assert(summary.requests === 2, `string max_tokens logged ${summary.requests} rows`);
+    assert(summary.spendUsd < 0.01, `string max_tokens settled high at ${summary.spendUsd}`);
   });
 }
 
