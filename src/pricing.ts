@@ -54,7 +54,7 @@ const CHARS_PER_TOKEN = 4;
 
 export type Preflight = {
   usage: Usage;
-  /** True when output is capped (max_tokens / embeddings). False holds the remaining hard headroom. */
+  /** True when output is capped (max_tokens, including a numeric string, or embeddings). False holds the remaining hard headroom. */
   outputBounded: boolean;
   costUsd: number;
   promptCostUsd: number;
@@ -63,6 +63,23 @@ export type Preflight = {
 function finiteNum(v: unknown): number | undefined {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   return undefined;
+}
+
+/** Plain decimal, so "0x10" and "1e2" are not treated as a small cap. */
+const DECIMAL_TOKEN_CAP = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+/**
+ * Token cap from the JSON body. A number is used as-is. A numeric string counts
+ * too: ignoring `"1000"` made the call look unbounded and hold the rest of the
+ * hard budget. Blank, hex, exponent, and other non-decimal text stay unset.
+ */
+function tokenCap(v: unknown): number | undefined {
+  if (typeof v === "number") return finiteNum(v);
+  if (typeof v !== "string") return undefined;
+  const text = v.trim();
+  if (!DECIMAL_TOKEN_CAP.test(text)) return undefined;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function textChars(value: unknown): number {
@@ -104,7 +121,7 @@ export function preflightFromBody(
   let outputTokens = 0;
   let outputBounded = embeddings;
   if (!embeddings && body) {
-    const cap = finiteNum(body.max_completion_tokens) ?? finiteNum(body.max_tokens);
+    const cap = tokenCap(body.max_completion_tokens) ?? tokenCap(body.max_tokens);
     if (cap != null && cap >= 0) {
       outputTokens = Math.floor(cap);
       outputBounded = true;
